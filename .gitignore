@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+out/
+out_smoke/
+pandas_train.json
+pandas_test.json
+train_polars.json
+test_polars.json
+train.log
+.venv/
