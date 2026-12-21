@@ -2,7 +2,7 @@
 
 For each pandas item: synthesize data, run the gold pandas (must run & be
 non-empty), translate the pandas to Polars, run the Polars on the SAME data,
-and keep the item only when canon(polars) == canon(pandas). Every kept row thus
+and keep the item only when the two answers match (H.same_answer). Every kept row thus
 has a Polars label that is provably correct on the synthetic instance.
 
 The eval/test set stores the pandas gold (the ground-truth answer source); the
@@ -26,17 +26,16 @@ def verify(inp, pandas_q):
     if pol is None:
         return None, "untranslated"
     try:
-        env = H.build_env(tables, pandas_q)
+        env, ordered = H.drop_sort_ties(H.build_env(tables, pandas_q), pandas_q)
         gold = H.exec_pandas(env, pandas_q)
         if not H.nonempty(gold):
             return None, "empty_gold"
-        gc = H.canon(gold)
     except Exception:
         return None, "pandas_err"
     try:
         penv = H.to_polars_env(env)
         pv = H.exec_polars(penv, pol)
-        if H.canon(pv) == gc:
+        if H.same_answer(gold, pv, ordered):
             return pol, "ok"
         return None, "mismatch"
     except Exception:

@@ -24,7 +24,7 @@ def executable(inp, q):
     try:
         env = H.build_env(tables, q)
         val = H.exec_pandas(env, q)
-        _ = H.canon(val)
+        H.table(val)
         return True
     except Exception:
         return False

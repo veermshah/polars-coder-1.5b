@@ -3,9 +3,9 @@
 Schema parsing and synthetic-data synthesis are inherited from the pandas
 project's validated approach (balanced-paren schema scan; one DataFrame per
 table with the gold query's literals injected so filters hit rows). We add a
-Polars executor and a value-canonicalizer shared by pandas gold and Polars
+Polars executor and an answer comparison shared by pandas gold and Polars
 predictions, so a gold pandas answer and a candidate Polars answer are compared
-purely by value.
+by value, row by row, and in order when the question asks for a sort.
 """
 import re, ast
 import numpy as np
@@ -105,6 +105,30 @@ def build_env(tables, gold_code):
     return env
 
 
+SORT_RE = re.compile(r"\.sort_values\(\s*(?:by\s*=\s*)?(\[[^\]]*\]|'[^']*'|\"[^\"]*\")")
+
+
+def sort_columns(code):
+    """Columns the gold pandas sorts by, or [] when it doesn't sort."""
+    m = SORT_RE.search(code)
+    return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)) if m else []
+
+
+def drop_sort_ties(env, gold_code):
+    """Make a sorted question have one right order.
+
+    Rows that tie on the sort columns may come back in either order, so keep one of each. Returns
+    (env, ordered). `ordered` is False when the gold doesn't sort, or sorts by a column it computes
+    (such as a group count), where ties can't be removed up front.
+    """
+    cols = sort_columns(gold_code)
+    hit = [k for k, df in env.items() if cols and set(cols) <= set(df.columns)]
+    if not hit:
+        return env, False
+    return {k: (df.drop_duplicates(subset=cols).reset_index(drop=True) if k in hit else df)
+            for k, df in env.items()}, True
+
+
 def to_polars_env(env):
     return {k: pl.from_pandas(v) for k, v in env.items()}
 
@@ -117,10 +141,25 @@ SAFE_BUILTINS = {k: (__builtins__[k] if isinstance(__builtins__, dict) else geta
                  for k in _SAFE_KEYS
                  if (k in __builtins__ if isinstance(__builtins__, dict) else hasattr(__builtins__, k))}
 
-UNSAFE = ("import", "__import__", "__builtins__", "__class__", "__subclass", "__globals__",
-          "__base__", "__mro__", "getattr", "setattr", "delattr", "globals(", "locals(",
-          "vars(", "open(", "exec(", "eval(", "compile(", "input(", "os.", "sys.",
-          "subprocess", "shutil", "socket", "pathlib", "Path(", "breakpoint", "__dict__")
+# A parsed-code guard. Matching raw text instead would also reject harmless code: `photos.filter(...)`
+# contains "os.", and a column called "important" contains "import".
+BLOCKED_NAMES = {"getattr", "setattr", "delattr", "globals", "locals", "vars", "open", "exec", "eval",
+                 "compile", "input", "breakpoint", "os", "sys", "subprocess", "shutil", "socket", "pathlib"}
+BLOCKED_ATTRS = ("read_", "scan_", "write_", "sink_", "to_csv", "to_pickle", "to_parquet", "to_json", "to_excel")
+POLARS_IMPORT = re.compile(r"^[ \t]*import[ \t]+polars(?:[ \t]+as[ \t]+pl)?[ \t]*;?[ \t]*$", re.M)
+
+
+def check_safe(code):
+    """Raise ValueError if the code imports anything or reaches for I/O, builtins or dunders."""
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError("unsafe: import")
+        if isinstance(node, ast.Name) and (node.id in BLOCKED_NAMES or node.id.startswith("__")):
+            raise ValueError(f"unsafe: {node.id}")
+        if isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr.startswith(BLOCKED_ATTRS)):
+            raise ValueError(f"unsafe: .{node.attr}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value and "{" in node.value:
+            raise ValueError("unsafe: format string")
 
 
 def _extract(code, g, loc):
@@ -140,9 +179,7 @@ def _extract(code, g, loc):
 
 
 def exec_pandas(env, code):
-    if any(tok in code for tok in UNSAFE):
-        raise ValueError("unsafe")
-    ast.parse(code)
+    check_safe(code)
     g = {"__builtins__": SAFE_BUILTINS, "pd": pd, "np": np}
     g.update({k: v.copy() for k, v in env.items()})
     loc = {}
@@ -151,50 +188,56 @@ def exec_pandas(env, code):
 
 
 def exec_polars(penv, code):
-    if any(tok in code for tok in UNSAFE):
-        raise ValueError("unsafe")
-    ast.parse(code)
-    g = {"__builtins__": SAFE_BUILTINS, "pl": pl}
+    # Polars is already in scope as `pl`, so importing it is redundant, not wrong.
+    code = POLARS_IMPORT.sub("", code)
+    check_safe(code)
+    g = {"__builtins__": {**SAFE_BUILTINS, "print": lambda *a, **k: None}, "pl": pl, "polars": pl}
     g.update({k: v.clone() for k, v in penv.items()})
     loc = {}
     exec(code, g, loc)  # noqa: S102 - locked-down namespace
     return _extract(code, g, loc)
 
 
-# ---------- value canonicalization (shared; order- and float-robust) ----------
-def _flatten(obj):
+# ---------- comparing answers ----------
+def _norm(v):
+    if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)) or v is pd.NA or v is pd.NaT:
+        return "null"
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, float):
+        v = int(v) if v.is_integer() else round(v, 4)
+    return str(v).strip()
+
+
+def table(obj):
+    """(column names or None, rows of normalized values) for any answer shape."""
     if isinstance(obj, pd.DataFrame):
-        return obj.values.flatten().tolist()
-    if isinstance(obj, pd.Series):
-        return obj.tolist()
-    if isinstance(obj, pl.DataFrame):
-        out = []
-        for col in obj.columns:
-            out.extend(obj[col].to_list())
-        return out
-    if isinstance(obj, pl.Series):
-        return obj.to_list()
-    if isinstance(obj, (np.ndarray, list, tuple)):
-        return list(np.array(obj, dtype=object).flatten().tolist())
-    if isinstance(obj, pd.api.extensions.ExtensionArray):  # e.g. pandas .unique() -> ArrowStringArray
-        return list(np.asarray(obj, dtype=object).tolist())
-    return [obj]
+        names, rows = [str(c) for c in obj.columns], obj.itertuples(index=False, name=None)
+    elif isinstance(obj, pl.DataFrame):
+        names, rows = obj.columns, obj.rows()
+    elif isinstance(obj, (pd.Series, pl.Series, np.ndarray, list, tuple, pd.api.extensions.ExtensionArray)):
+        names, rows = None, ((v,) for v in list(obj))
+    else:
+        names, rows = None, [(obj,)]
+    return names, [tuple(_norm(v) for v in r) for r in rows]
 
 
-def canon(obj):
-    out = []
-    for v in _flatten(obj):
-        if isinstance(v, (np.floating,)):
-            v = float(v)
-        if isinstance(v, (np.integer,)):
-            v = int(v)
-        if isinstance(v, float):
-            if v.is_integer():
-                v = int(v)
-            else:
-                v = round(v, 4)
-        out.append(str(v).strip())
-    return sorted(out)
+def same_answer(gold, pred, ordered=False):
+    """Do two answers hold the same table?
+
+    Values must line up row by row. Column order never matters when both sides name the same columns.
+    Row order matters only when `ordered` is set, which is when the question asks for a sort.
+    """
+    gn, g = table(gold)
+    pn, p = table(pred)
+    if gn and pn and gn != pn and len(set(gn)) == len(gn) and sorted(gn) == sorted(pn):
+        idx = [pn.index(c) for c in gn]
+        p = [tuple(r[i] for i in idx) for r in p]
+    gw, pw = (len(g[0]) if g else 0), (len(p[0]) if p else 0)
+    if gw != pw and (len(g) == 1 or gw == 1) and (len(p) == 1 or pw == 1):
+        # The same list of numbers, one laid out across and the other down (df.agg(['min', 'max'])).
+        g, p = [(v,) for r in g for v in r], [(v,) for r in p for v in r]
+    return g == p if ordered else sorted(g) == sorted(p)
 
 
 def nonempty(obj):
