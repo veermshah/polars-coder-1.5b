@@ -1,7 +1,7 @@
 """Execution-accuracy eval for NL->Polars.
 
 The model emits Polars; we execute it on synthetic data and compare its result,
-by value, to the answer produced by the item's GOLD PANDAS query on the same
+row by row (in order, if the question asks for a sort), to the answer produced by the item's GOLD PANDAS query on the same
 data. The pandas gold is the ground truth, so the translator plays no part in
 scoring — only in producing training labels.
 
@@ -12,6 +12,8 @@ Modes:
             (harness self-test; should be ~100%).
   --base    evaluate the base model with no adapter.
   (default) evaluate the fine-tuned adapter.
+  --save F  write the raw predictions to F.
+  --preds F score predictions saved earlier. Needs no GPU, so scoring changes don't mean regenerating.
 """
 import os, re, json, argparse, random
 import harness as H
@@ -50,6 +52,8 @@ def main():
     ap.add_argument("--base", action="store_true")
     ap.add_argument("--adapter", default=ADAPTER_DEFAULT)
     ap.add_argument("--n", type=int, default=500)
+    ap.add_argument("--save")
+    ap.add_argument("--preds")
     args = ap.parse_args()
 
     data = json.load(open(TESTJSON, encoding="utf-8"))
@@ -57,7 +61,11 @@ def main():
     data = data[: args.n]
     print(f"loaded {len(data)} benchmark questions")
 
-    if args.sanity:
+    if args.preds:
+        preds = json.load(open(args.preds, encoding="utf-8"))
+        if len(preds) != len(data):
+            raise SystemExit(f"{args.preds} holds {len(preds)} predictions for {len(data)} questions")
+    elif args.sanity:
         preds = [ex["polars"] for ex in data]
     else:
         import torch
@@ -83,35 +91,39 @@ def main():
             if (i + 1) % 50 == 0:
                 print(f"  generated {i+1}/{len(data)}")
 
-    match = gold_ok = 0
+    if args.save:
+        json.dump(preds, open(args.save, "w", encoding="utf-8"), indent=0)
+
+    score = {"sorted": [0, 0], "other": [0, 0]}   # [matched, scored]
     fails = []
     for ex, pred in zip(data, preds):
         tables = H.parse_schema(ex["input"])
         if not tables:
             continue
         try:
-            env = H.build_env(tables, ex["pandas"])
+            env, ordered = H.drop_sort_ties(H.build_env(tables, ex["pandas"]), ex["pandas"])
             gold_val = H.exec_pandas(env, ex["pandas"])
             if not H.nonempty(gold_val):
                 continue
-            gold_c = H.canon(gold_val)
-            gold_ok += 1
         except Exception:
             continue
+        bucket = score["sorted" if ordered else "other"]
+        bucket[1] += 1
         try:
-            penv = H.to_polars_env(env)
-            pred_val = H.exec_polars(penv, pred)
-            if H.canon(pred_val) == gold_c:
-                match += 1
+            if H.same_answer(gold_val, H.exec_polars(H.to_polars_env(env), pred), ordered):
+                bucket[0] += 1
             else:
                 fails.append(H.question_of(ex["input"])[:70])
-        except Exception:
-            fails.append("[ERR] " + H.question_of(ex["input"])[:62])
+        except Exception as err:
+            fails.append(f"[{type(err).__name__}] " + H.question_of(ex["input"])[:62])
 
-    tag = "SANITY verified-polars-as-pred" if args.sanity else ("BASE" if args.base else "FINE-TUNED")
+    match, gold_ok = (sum(v[i] for v in score.values()) for i in (0, 1))
+    tag = "SANITY verified-polars-as-pred" if args.sanity else (args.preds or ("BASE" if args.base else "FINE-TUNED"))
     print(f"\n=== {tag} ===")
     print(f"scored set (gold runs & non-empty): {gold_ok}/{len(data)}")
     print(f"execution accuracy: {match}/{gold_ok} = {100*match/max(gold_ok,1):.1f}%")
+    for name, (m, n) in score.items():
+        print(f"  {name:6s} questions: {m}/{n} = {100*m/max(n,1):.1f}%")
     if not args.sanity:
         print("sample misses:")
         for f in fails[:12]:

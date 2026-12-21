@@ -5,7 +5,7 @@ Natural-language → **[Polars](https://pola.rs)** code. A QLoRA fine-tune of
 into a single line of Polars.
 
 **Model:** https://huggingface.co/veermshah/polars-coder-1.5b
-&nbsp;·&nbsp; **Execution accuracy: 0.6% (base) → 88.2% (fine-tuned)**
+&nbsp;·&nbsp; **Results are being rerun**, see [Results](#results)
 
 Third piece in a portfolio on *natural-language interfaces to data*:
 [duckdb-coder-1.5b](https://github.com/veermshah/duckdb-coder-1.5b) (NL→SQL) ·
@@ -14,8 +14,7 @@ Third piece in a portfolio on *natural-language interfaces to data*:
 
 ## The idea: self-verifying training data
 
-There is no public NL→Polars dataset. Rather than trust a hand-written or
-LLM-generated one, this repo *manufactures* the labels and then *proves each one
+Rather than trust hand-written or LLM-generated NL→Polars labels, this repo *manufactures* the labels and then *proves each one
 correct* by execution:
 
 ```
@@ -25,17 +24,16 @@ text-to-pandas (executable subset)
 candidate Polars
     │  gen_data.py       run pandas gold AND Polars on the same synthetic table
     ▼
-keep row  ⇔  canon(polars_result) == canon(pandas_result)
+keep row  ⇔  same_answer(pandas_result, polars_result)
 ```
 
 Every kept label is an execution-verified Polars program. From 20,970 clean
-pandas rows this yields **19,974** verified NL→Polars pairs (95.3%); only 18 rows
-across the whole corpus were ambiguous enough to drop.
+pandas rows the released model's build kept **19,974** verified NL→Polars pairs (95.3%).
 
-The **evaluation is independent of the translator**: the model's Polars is executed
-and compared by value to the answer of the item's *pandas* gold query — so a correct
-answer reached by any Polars code counts, and the data-gen translator never appears
-at scoring time.
+At scoring time the model's Polars is executed and compared with the answer of the
+item's *pandas* gold query, so a correct answer reached by any Polars code counts.
+The translator does decide which questions are in the test set: only ones it can
+translate are kept.
 
 ## Reproduce
 
@@ -48,15 +46,18 @@ python gen_data.py    # translate + execution-verify  -> train_polars.json / tes
 python train.py       # QLoRA fine-tune  -> out/adapter
 
 python eval_bench.py --sanity   # harness self-test (expect 500/500)
-python eval_bench.py --base     # base model  (expect ~0.6%)
-python eval_bench.py            # fine-tuned  (expect ~88%)
+python eval_bench.py --base --save base.json    # base model
+python eval_bench.py --save tuned.json          # fine-tuned
+python eval_bench.py --preds tuned.json         # rescore saved answers, no GPU needed
+
+python -m pytest test_harness.py                # scoring tests (pip install pytest)
 ```
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `harness.py` | schema parsing, synthetic-data synthesis, sandboxed pandas+Polars execution, value canonicalizer |
+| `harness.py` | schema parsing, synthetic-data synthesis, sandboxed pandas+Polars execution, answer comparison |
 | `translate.py` | rule-based pandas → Polars translator (proposes labels; execution decides) |
 | `gen_data.py` | translate + execution-verify → the Polars training/eval sets |
 | `prep.py` | download the source corpus and keep the executable pandas subset |
@@ -65,10 +66,24 @@ python eval_bench.py            # fine-tuned  (expect ~88%)
 
 ## Results
 
-| Model | Execution accuracy (n=500) |
+The first release reported these scores (n=500):
+
+| Model | Execution accuracy, original scoring |
 |-------|---------------------------:|
 | Qwen2.5-Coder-1.5B-Instruct (base) | 0.6% (3/500) |
-| **polars-coder-1.5b** | **88.2% (441/500)** |
+| polars-coder-1.5b | 88.2% (441/500) |
+
+**Don't compare the two.** The original scoring had three bugs, fixed since:
+
+- Any answer containing `import` was marked wrong, including a correct one that began
+  with `import polars as pl`. This can only have lowered a score, and most likely
+  lowered the base model's.
+- Row order was ignored, so a sort in the wrong direction passed. Values also didn't
+  have to line up row by row. This can only have raised a score.
+- The safety check matched raw text, so code like `photos.filter(...)` was refused
+  because it contains `os.`.
+
+Both models need a rerun with the fixed scoring. New numbers will replace the table.
 
 Scope: filter, select, sort, scalar/multi aggregation, row counts, distinct values,
 single-key group-by counts. See the [model card](https://huggingface.co/veermshah/polars-coder-1.5b)
