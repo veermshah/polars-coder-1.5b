@@ -1,5 +1,9 @@
 # polars-coder-1.5b
 
+[![polars-coder-1.5b demo](media/demo.gif)](media/demo.mp4)
+
+[Watch the 21-second demo](media/demo.mp4)
+
 Natural-language → **[Polars](https://pola.rs)** code. A QLoRA fine-tune of
 `Qwen/Qwen2.5-Coder-1.5B-Instruct` that turns a question about one or more tables
 into a single line of Polars.
